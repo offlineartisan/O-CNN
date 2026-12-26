@@ -548,63 +548,111 @@ void search_key_cpu(int* idx, const Dtype* key, const int n_key,
 }
 
 
+namespace {
+
+inline uint32 morton_expand3(uint32 x) {
+  x &= 0x000003ffu;
+  x = (x | (x << 16)) & 0x030000ffu;
+  x = (x | (x <<  8)) & 0x0300f00fu;
+  x = (x | (x <<  4)) & 0x030c30c3u;
+  x = (x | (x <<  2)) & 0x09249249u;
+  return x;
+}
+
+inline uint32 morton_compact3(uint32 x) {
+  x &= 0x09249249u;
+  x = (x | (x >>  2)) & 0x030c30c3u;
+  x = (x | (x >>  4)) & 0x0300f00fu;
+  x = (x | (x >>  8)) & 0x030000ffu;
+  x = (x | (x >> 16)) & 0x000003ffu;
+  return x;
+}
+
+inline uint64 morton_expand3(uint64 x) {
+  x &= 0x00000000001fffffull;
+  x = (x | (x << 32)) & 0x001f00000000ffffull;
+  x = (x | (x << 16)) & 0x001f0000ff0000ffull;
+  x = (x | (x <<  8)) & 0x100f00f00f00f00full;
+  x = (x | (x <<  4)) & 0x10c30c30c30c30c3ull;
+  x = (x | (x <<  2)) & 0x1249249249249249ull;
+  return x;
+}
+
+inline uint64 morton_compact3(uint64 x) {
+  x &= 0x1249249249249249ull;
+  x = (x | (x >>  2)) & 0x10c30c30c30c30c3ull;
+  x = (x | (x >>  4)) & 0x100f00f00f00f00full;
+  x = (x | (x >>  8)) & 0x001f0000ff0000ffull;
+  x = (x | (x >> 16)) & 0x001f00000000ffffull;
+  x = (x | (x >> 32)) & 0x00000000001fffffull;
+  return x;
+}
+
+template<typename Dtype>
+inline Dtype morton_depth_mask(const int depth) {
+  const int max_bits = (sizeof(Dtype) == 4) ? 10 : 21;
+  if (depth <= 0) return Dtype(0);
+  if (depth >= max_bits) return (Dtype(1) << max_bits) - Dtype(1);
+  return (Dtype(1) << depth) - Dtype(1);
+}
+
+}  // namespace
+
+
 template<typename Dtype>
 void compute_key(Dtype& key, const Dtype* pt, const int depth) {
-  key = 0;
-  for (int i = 0; i < depth; i++) {
-    Dtype mask = 1u << i;
-    for (int j = 0; j < 3; j++) {
-      key |= (pt[j] & mask) << (2 * i + 2 - j);
-    }
-  }
+  const Dtype mask = morton_depth_mask<Dtype>(depth);
+  key = (morton_expand3(pt[0] & mask) << 2) |
+        (morton_expand3(pt[1] & mask) << 1) |
+        morton_expand3(pt[2] & mask);
 }
 
 
 template<typename Dtype>
 void compute_pt(Dtype* pt, const Dtype& key, const int depth) {
-  for (int i = 0; i < 3; pt[i++] = 0u);
-  const Dtype bit = 1;
-  for (int i = 0; i < depth; i++) {
-    for (int j = 0; j < 3; j++) {
-      // bit mask
-      Dtype mask = bit << (3 * i + 2 - j);
-      // put the bit to position i
-      pt[j] |= (key & mask) >> (2 * i + 2 - j);
-    }
-  }
+  const Dtype mask = morton_depth_mask<Dtype>(depth);
+  pt[0] = morton_compact3(key >> 2) & mask;
+  pt[1] = morton_compact3(key >> 1) & mask;
+  pt[2] = morton_compact3(key) & mask;
 }
 
 
 template<typename Dtype>
 void xyz2key_cpu(Dtype* key, const Dtype* xyz, const int num, const int depth) {
   typedef typename KeyTrait<Dtype>::uints T;
+  const int lane_bits = static_cast<int>(sizeof(T) * 8);
+  const Dtype lane_mask = (Dtype(1) << lane_bits) - Dtype(1);
+  const Dtype coord_mask = (depth <= 0) ? Dtype(0) :
+      ((depth >= lane_bits) ? lane_mask : ((Dtype(1) << depth) - Dtype(1)));
+  const Dtype id_mask = lane_mask << (3 * lane_bits);
 
   for (int i = 0; i < num; ++i) {
-    Dtype pt[3] = { 0, 0, 0 }, key_out = 0;
-    const T* ptr = reinterpret_cast<const T*>(xyz + i);
-    T* ptr_out = reinterpret_cast<T*>(&key_out);
-    for (int j = 0; j < 3; ++j) {
-      pt[j] = static_cast<Dtype>(ptr[j]);
-    }
-    compute_key(key_out, pt, depth);
-    ptr_out[3] = ptr[3];
-    key[i] = key_out;
+    const Dtype v = xyz[i];
+    const Dtype x = v & coord_mask;
+    const Dtype y = (v >> lane_bits) & coord_mask;
+    const Dtype z = (v >> (2 * lane_bits)) & coord_mask;
+    const Dtype m = (morton_expand3(x) << 2) |
+                    (morton_expand3(y) << 1) |
+                    morton_expand3(z);
+    key[i] = (v & id_mask) | (m & ~id_mask);
   }
 }
 
 template<typename Dtype>
 void key2xyz_cpu(Dtype* xyz, const Dtype* key, const int num, const int depth) {
   typedef typename KeyTrait<Dtype>::uints T;
+  const int lane_bits = static_cast<int>(sizeof(T) * 8);
+  const Dtype lane_mask = (Dtype(1) << lane_bits) - Dtype(1);
+  const Dtype coord_mask = (depth <= 0) ? Dtype(0) :
+      ((depth >= lane_bits) ? lane_mask : ((Dtype(1) << depth) - Dtype(1)));
+  const Dtype id_mask = lane_mask << (3 * lane_bits);
 
   for (int i = 0; i < num; ++i) {
-    Dtype pt[3] = { 0 };
-    compute_pt(pt, key[i], depth);
-
-    xyz[i] = key[i];
-    T* ptr = reinterpret_cast<T*>(xyz + i);
-    for (int j = 0; j < 3; ++j) {
-      ptr[j] = static_cast<T>(pt[j]);
-    }
+    const Dtype k = key[i];
+    const Dtype x = morton_compact3(k >> 2) & coord_mask;
+    const Dtype y = morton_compact3(k >> 1) & coord_mask;
+    const Dtype z = morton_compact3(k) & coord_mask;
+    xyz[i] = (k & id_mask) | x | (y << lane_bits) | (z << (2 * lane_bits));
   }
 }
 
